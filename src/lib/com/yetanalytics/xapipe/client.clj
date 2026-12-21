@@ -16,6 +16,7 @@
             [com.yetanalytics.xapipe.util.time :as t]
             [com.yetanalytics.xapipe.spec.common :as cspec])
   (:import [org.apache.http.impl.client CloseableHttpClient]
+           [java.io InputStream]
            [java.net ConnectException]))
 
 ;; Add multipart-mixed output coercion
@@ -211,15 +212,19 @@
     :or   {xapi-prefix "/xapi"}}
    statements
    attachments]
-  (let [boundary (multipart/gen-boundary)]
+  (let [boundary (multipart/gen-boundary)
+        ;; The body is a stream that can be read only once, so keep a way to
+        ;; build it again for a retry. See async-request.
+        body-fn  #(multipart/post-body boundary statements attachments)]
     (-> post-request-base
         (assoc-in [:headers "x-experience-api-version"]
                   xapi-version)
         (merge
-         {:url  (format "%s%s/statements"
-                        url-base
-                        xapi-prefix)
-          :body (multipart/post-body boundary statements attachments)})
+         {:url       (format "%s%s/statements"
+                             url-base
+                             xapi-prefix)
+          :body      (body-fn)
+          ::body-fn  body-fn})
 
         (assoc-in [:headers "content-type"]
                   (format "multipart/mixed; boundary=%s" boundary))
@@ -264,8 +269,18 @@
 
 (declare async-request)
 
+(defn- close-stream-body!
+  "Close a request body stream that a try has used, so its writer stops."
+  [{:keys [body]}]
+  (when (instance? InputStream body)
+    (try
+      (.close ^InputStream body)
+      (catch Exception ex
+        (log/debug ex "Could not close request body")))))
+
 (defn maybe-retry
   [ret-chan reporter req attempt backoff-opts & [?cause]]
+  (close-stream-body! req)
   (if-let [backoff (u/backoff-ms
                     attempt
                     backoff-opts)]
@@ -330,7 +345,11 @@
                                    :async? true)
                       ;; If there is an oauth token result, use it, overwriting
                       ;; any existing token
-                      oauth-v (assoc :oauth-token oauth-v))]
+                      oauth-v (assoc :oauth-token oauth-v)
+                      ;; A retry can't re-send a stream body the first try
+                      ;; used, so build the body again
+                      (and (pos? attempt) (::body-fn request))
+                      (assoc :body ((::body-fn request))))]
             (client/request
              req
              (fn [{:keys [status]
